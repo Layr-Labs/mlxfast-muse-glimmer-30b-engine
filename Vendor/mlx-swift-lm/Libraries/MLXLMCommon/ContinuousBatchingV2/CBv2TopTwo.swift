@@ -213,14 +213,22 @@ package func cbv2TopTwoRows(_ logits: MLXArray) -> (ids: MLXArray, values: MLXAr
 }
 
 private let cbv2PackedReadoutHeader = """
+    inline float cbv2_round_cap(float cap) {
+        const uint word = as_type<uint>(cap);
+        if ((word & 0x7fffffffu) > 0x7f800000u) {
+            return as_type<float>((word & 0xffff0000u) | 0x00400000u);
+        }
+        return as_type<float>((word + 0x7fffu + ((word >> 16) & 1u)) & 0xffff0000u);
+    }
+
     inline bfloat16_t cbv2_readout(
-        bfloat16_t raw, bfloat16_t mult, bfloat16_t cap, bool has_cap
+        bfloat16_t raw, bfloat16_t mult, float cap, bool has_cap
     ) {
         bfloat16_t scaled = raw * mult;
         if (has_cap) {
-            bfloat16_t q = scaled / cap;
+            bfloat16_t q = bfloat16_t(float(scaled) / cap);
             bfloat16_t t = bfloat16_t(metal::precise::tanh(float(q)));
-            scaled = t * cap;
+            scaled = bfloat16_t(float(t) * cap);
         }
         return scaled;
     }
@@ -239,7 +247,7 @@ private let cbv2PackedReadoutHeader = """
 
     inline float cbv2_readout_value(
         uint key, const device bfloat16_t* raw, uint id,
-        bfloat16_t mult, bfloat16_t cap, bool has_cap
+        bfloat16_t mult, float cap, bool has_cap
     ) {
         uint rank = key >> 16;
         // The comparison key intentionally discards zero sign and NaN payload.
@@ -316,7 +324,7 @@ private let cbv2FusedReadoutTopTwoStage1 = MLXFast.metalKernel(
         const uint end = min(vocab, start + chunk_size);
 
         const bfloat16_t mult = bfloat16_t(params[0]);
-        const bfloat16_t cap = bfloat16_t(params[1]);
+        const float cap = cbv2_round_cap(params[1]);
         const bool has_cap = params[1] > 0.0f;
         const float fmult = float(mult);
         const bool can_skip = has_cap && fmult > 1e-6f && fmult < 1e6f;

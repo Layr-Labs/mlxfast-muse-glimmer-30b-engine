@@ -1066,10 +1066,8 @@ public enum CBv2SmallProjection {
     /// `CBV2_FP8_OPROJ_COOP=0` disables 4 KB double-buffered cooperative s_av on non-SPLIT (o_proj) strict-low verify rows.
     public static let coopOProjEnabled: Bool =
         ProcessInfo.processInfo.environment["CBV2_FP8_OPROJ_COOP"] != "0"
-    /// `CBV2_DENSE_COOP=0` disables 4 KB double-buffered cooperative s_av on non-SPLIT dense BF16 (q/gate) strict-low verify rows.
     public static let coopDenseEnabled: Bool =
         ProcessInfo.processInfo.environment["CBV2_DENSE_COOP"] != "0"
-    /// `CBV2_FP8_TM4=0` disables single-body TM=4 RG=1 pure-SPLIT FP8 verify kernels on strict-C3 low-acceptance rows >= 5.
     public static let fp8TM4Enabled: Bool =
         ProcessInfo.processInfo.environment["CBV2_FP8_TM4"] != "0"
 
@@ -1443,6 +1441,166 @@ public enum CBv2SmallProjection {
             launch = made
         }
         return launch(arrays)
+    }
+
+    // Wave 2 one-part E4M3 output tile, with one owner for each final column.
+    private static let fp8AttentionOutputMain = """
+        template <typename T, int K, int V>
+        inline void cbv2_sp_fp8_bn1_tm4_4sg(
+            const device uint8_t* mat, float weight_scale, const device T* in_vec,
+            device T* out_vec, int N, int NOUT, int tile, uint simd_gid, uint simd_lid) {
+            constexpr int TM = 4;
+            constexpr int TN = 4;
+            constexpr int blockN = 32 * TN;
+            constexpr int n_iter = K / blockN;
+            constexpr int leftover = K - blockN * n_iter;
+            constexpr int P = V * TM;
+            static_assert(P <= 32, "at most 32 values per lane");
+            constexpr int P2 = P <= 1 ? 1 : P <= 2 ? 2 : P <= 4 ? 4 : P <= 8 ? 8 : P <= 16 ? 16 : 32;
+            constexpr int SH = P2 == 1 ? 5 : P2 == 2 ? 4 : P2 == 4 ? 3 : P2 == 8 ? 2 : P2 == 16 ? 1 : 0;
+            constexpr uint LOW = (1u << SH) - 1u;
+            const float dscale = weight_scale * 256.0f;
+            const int orig_row = (tile * 4 + int(simd_gid)) * TM;
+            if (orig_row >= N) { return; }
+            const int out_row = orig_row + TM <= N ? orig_row : N - TM;
+            int bn = int(simd_lid) * TN;
+            const device uint8_t* rows = mat + size_t(out_row) * K;
+            float r[P2];
+            CBV2_SP_UNROLL
+            for (int i = 0; i < P2; i++) { r[i] = 0; }
+            if constexpr (n_iter > 0) {
+                uint wq[TM];
+                CBV2_SP_UNROLL
+                for (int tm = 0; tm < TM; tm++) { wq[tm] = *(const device uint*)(rows + tm * K + bn); }
+                for (int it = 0; it < n_iter - 1; it++) {
+                    uint wn[TM];
+                    CBV2_SP_UNROLL
+                    for (int tm = 0; tm < TM; tm++) { wn[tm] = *(const device uint*)(rows + tm * K + bn + blockN); }
+                    T inter[TM][TN];
+                    CBV2_SP_UNROLL
+                    for (int tm = 0; tm < TM; tm++) {
+                        const uint w = wq[tm];
+                        const uint lo = ((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8);
+                        const uint hi = ((w >> 1) & 0x3F803F80u) | (w & 0x80008000u);
+                        const float2 f02 = float2(as_type<half2>(lo)) * dscale;
+                        const float2 f13 = float2(as_type<half2>(hi)) * dscale;
+                        inter[tm][0] = static_cast<T>(f02.x);
+                        inter[tm][1] = static_cast<T>(f13.x);
+                        inter[tm][2] = static_cast<T>(f02.y);
+                        inter[tm][3] = static_cast<T>(f13.y);
+                    }
+                    CBV2_SP_UNROLL
+                    for (int v = 0; v < V; v++) {
+                        const ushort4 av_v = *(const device ushort4*)(in_vec + v * K + bn);
+                        CBV2_SP_UNROLL
+                        for (int tn = 0; tn < TN; tn++) {
+                            const float a = static_cast<float>(as_type<T>(av_v[tn]));
+                            CBV2_SP_UNROLL
+                            for (int tm = 0; tm < TM; tm++) { r[v * TM + tm] += inter[tm][tn] * a; }
+                        }
+                    }
+                    CBV2_SP_UNROLL
+                    for (int tm = 0; tm < TM; tm++) { wq[tm] = wn[tm]; }
+                    bn += blockN;
+                }
+                T inter[TM][TN];
+                CBV2_SP_UNROLL
+                for (int tm = 0; tm < TM; tm++) {
+                    const uint w = wq[tm];
+                    const uint lo = ((w & 0x007F007Fu) << 7) | ((w & 0x00800080u) << 8);
+                    const uint hi = ((w >> 1) & 0x3F803F80u) | (w & 0x80008000u);
+                    const float2 f02 = float2(as_type<half2>(lo)) * dscale;
+                    const float2 f13 = float2(as_type<half2>(hi)) * dscale;
+                    inter[tm][0] = static_cast<T>(f02.x);
+                    inter[tm][1] = static_cast<T>(f13.x);
+                    inter[tm][2] = static_cast<T>(f02.y);
+                    inter[tm][3] = static_cast<T>(f13.y);
+                }
+                CBV2_SP_UNROLL
+                for (int v = 0; v < V; v++) {
+                    const ushort4 av_v = *(const device ushort4*)(in_vec + v * K + bn);
+                    CBV2_SP_UNROLL
+                    for (int tn = 0; tn < TN; tn++) {
+                        const float a = static_cast<float>(as_type<T>(av_v[tn]));
+                        CBV2_SP_UNROLL
+                        for (int tm = 0; tm < TM; tm++) { r[v * TM + tm] += inter[tm][tn] * a; }
+                    }
+                }
+                bn += blockN;
+            }
+            if constexpr (leftover > 0) {
+                const float nan_value = metal::numeric_limits<float>::quiet_NaN();
+                T inter[TM][TN];
+                for (int tm = 0; tm < TM; tm++) {
+                    for (int tn = 0; tn < TN; tn++) {
+                        if (bn + tn < K) {
+                            const uint8_t code = rows[tm * K + bn + tn];
+                            const float decoded = (code & 0x7F) == 0x7F ? nan_value : modelopt_e4m3_value(code);
+                            inter[tm][tn] = static_cast<T>(decoded * weight_scale);
+                        } else {
+                            inter[tm][tn] = T(0);
+                        }
+                    }
+                }
+                for (int v = 0; v < V; v++) {
+                    for (int tn = 0; tn < TN; tn++) {
+                        const float a = bn + tn < K ? static_cast<float>(in_vec[v * K + bn + tn]) : 0.0f;
+                        for (int tm = 0; tm < TM; tm++) { r[v * TM + tm] += inter[tm][tn] * a; }
+                    }
+                }
+            }
+            const ushort lid = ushort(simd_lid);
+            cbv2_sp_tree_step<P2, 16>(r, lid);
+            cbv2_sp_tree_step<(P2 >= 2 ? P2 / 2 : 1), 8>(r, lid);
+            cbv2_sp_tree_step<(P2 >= 4 ? P2 / 4 : 1), 4>(r, lid);
+            cbv2_sp_tree_step<(P2 >= 8 ? P2 / 8 : 1), 2>(r, lid);
+            cbv2_sp_tree_step<(P2 >= 16 ? P2 / 16 : 1), 1>(r, lid);
+            const bool holds = (simd_lid & LOW) == 0;
+            const int i = int(simd_lid >> SH);
+            if (holds && i < P && out_row + (i % TM) >= orig_row) {
+                out_vec[(i / TM) * NOUT + out_row + (i % TM)] = static_cast<T>(r[0]);
+            }
+        }
+        """
+
+    private static let fp8AttentionOutputLaunch = MLXFast.metalKernel(
+        name: "cbv2_fp8_attention_output_tiled", inputNames: ["m", "w", "x"], outputNames: ["y"],
+        source: """
+            alignas(8) threadgroup float p[256];
+            const int group = int(threadgroup_position_in_grid.y);
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            if (group < 207) {
+                cbv2_sp_fp8_bn1_tm4_4sg<bfloat16_t,4096,8>(
+                    m,w[0],x,y,6617,6656,2*group+int(sg/4),sg%4,lane);
+            } else {
+                cbv2_sp_fp8<bfloat16_t,4096,8,2,true,39,6656,2,1,true,1,false>(
+                    m+size_t(6617)*4096,w[0],x,y+6617,group-207,sg,lane,p);
+            }
+            """,
+        header: ModelOptActivationKernels.header + fp8Helper + fp8AttentionOutputMain
+    ).prepare(
+        template: [], grid: (32, 1816, 1), threadGroup: (32, 8, 1),
+        outputShapes: [[8, 6656]], outputDTypes: [.bfloat16])
+
+    /// Uses the trained output matrix on the strict-C3 pre-cast V8 route.
+    public static func fp8AttentionOutputPreCast(
+        _ layer: ModelOptCalibratedLinear, preCast: MLXArray
+    ) -> MLXArray? {
+        guard CBv2DraftRegime.lowAcceptance,
+            CBv2DraftRegime.strictLowVerifyEligible, CBv2DraftRegime.strictLowVerifyC3,
+            branchlessDVEnabled, coopOProjEnabled,
+            rowsOuter || fp8RowsOuterMode == 1 || fp8RowsOuterMode == 2,
+            rowsPerThreadOverride == nil, prefetchOverride == nil, oPrefetchEnv == nil,
+            preCast.ndim > 0, preCast.dtype == .bfloat16,
+            preCast.dim(-1) == 4096, preCast.size == 8 * 4096,
+            layer.outputDimensions == 6656,
+            fp8Takes(layer, inputs: 4096, dtype: .bfloat16), allBranchlessSafe([layer]),
+            let scale = layer.graphConstants?.outputScale
+        else { return nil }
+        let args = [layer.weight, scale, preCast.reshaped(8, 4096)]
+        let output = fp8AttentionOutputLaunch(args)[0]
+        return output.reshaped(Array(preCast.shape.dropLast()) + [6656])
     }
 
     /// Runs sibling FP8 projections directly on an already-cast `[..., K]`

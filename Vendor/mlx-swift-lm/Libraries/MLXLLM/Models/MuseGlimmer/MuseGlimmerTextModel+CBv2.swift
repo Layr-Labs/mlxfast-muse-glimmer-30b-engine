@@ -94,8 +94,6 @@ extension MuseGlimmerTextModel: CBv2LanguageModelPrefillForwardable {
 
 /// A multi-row teacher-forced forward is read at its last position only. Every
 /// row runs each layer's attention and writes its K/V; the last layer's
-/// gate and output projections, feed-forward half, final norm and readout run
-/// on the last row. Exact windows give a row the bytes it gets alone.
 extension MuseGlimmerTextModel: CBv2LastPositionLogitsForwardable {
     /// Layers of the multi-row teacher-forced forward that take MLX's prompt
     /// arithmetic (one GEMM per projection over all rows), the arithmetic the
@@ -480,7 +478,8 @@ extension MuseGlimmerTextModel {
             if gateApplied {
                 let flat = outputBLHD.reshaped(batch, length, -1)
                 if let fp8 = fp8Layer,
-                    let projected = CBv2SmallProjection.fp8ProductsPreCast([fp8], preCast: flat)?.first
+                    let projected = CBv2SmallProjection.fp8AttentionOutputPreCast(fp8, preCast: flat)
+                        ?? CBv2SmallProjection.fp8ProductsPreCast([fp8], preCast: flat)?.first
                 {
                     return projected
                 }
@@ -493,7 +492,8 @@ extension MuseGlimmerTextModel {
                     output: outputBLHD, gate: gate,
                     outShape: [batch, length, a.heads * a.headDimensions],
                     layer: fp8),
-                let projected = CBv2SmallProjection.fp8ProductsPreCast([fp8], preCast: preCast)?.first
+                let projected = CBv2SmallProjection.fp8AttentionOutputPreCast(fp8, preCast: preCast)
+                    ?? CBv2SmallProjection.fp8ProductsPreCast([fp8], preCast: preCast)?.first
             {
                 if MuseGlimmerVerifyProjections.selfTest {
                     let refGated = MuseGlimmerFusion.sigmoidGate([outputBLHD, gate])[0]
